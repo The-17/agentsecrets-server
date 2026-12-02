@@ -95,36 +95,32 @@ class AccountService:
         """
         Updates the user's last_active_at timestamp.
         Throttled to once every 15 minutes to prevent write amplification.
+        Uses a queryset update so a user deleted earlier in the same request
+        (DELETE /account/) is a harmless no-op instead of a DatabaseError.
         """
         now = timezone.now()
         try:
             last_active = user.last_active_at
         except User.DoesNotExist:
-            # The account was deleted by the request that triggered this stamp.
             return
         if last_active and (now - last_active) < timedelta(minutes=15):
             return
-
-        user.last_active_at = now
-        await user.asave(update_fields=["last_active_at"])
+        await User.objects.filter(pk=user.pk).aupdate(last_active_at=now)
 
     @staticmethod
     def stamp_user_activity_sync(*, user: User) -> None:
         """
         Synchronous variant of stamp_user_activity for WSGI middleware.
+        Queryset update so deleting the account mid-request is a no-op.
         """
         now = timezone.now()
         try:
             last_active = user.last_active_at
         except User.DoesNotExist:
-            # The response that triggered this stamp deleted the account
-            # (DELETE /account/). There is nobody left to stamp.
             return
         if last_active and (now - last_active) < timedelta(minutes=15):
             return
-
-        user.last_active_at = now
-        user.save(update_fields=["last_active_at"])
+        User.objects.filter(pk=user.pk).update(last_active_at=now)
 
     @staticmethod
     async def register_user(*, data: RegisterSchema) -> dict[str, Any]:
@@ -590,6 +586,47 @@ class AccountService:
                 BlacklistedToken.objects.get_or_create(token=token)
 
         await sync_to_async(blacklist_all)()
+
+    @staticmethod
+    async def request_reactivation(*, email: str) -> None:
+        """Email a reactivation code, but only to an actually deactivated account.
+
+        The view always returns success so this never enumerates accounts. No
+        challenge is created for unknown or active addresses. Delivery is
+        fail-closed inside issue().
+        """
+        from .email_challenges import issue
+
+        user = await User.objects.filter(email__iexact=email).afirst()
+        if user is None or user.is_active:
+            return
+        await issue(
+            user=user,
+            email=user.email,
+            purpose=EmailChallengePurpose.REACTIVATE,
+            subject="Reactivate your AgentSecrets account",
+            body="Your reactivation code is {code}. It expires in 15 minutes. "
+                 "If you did not request this, ignore this email.",
+        )
+
+    @staticmethod
+    async def reactivate_account(*, email: str, otp: int) -> None:
+        """Consume a REACTIVATE code and re-enable login for the account."""
+        from .email_challenges import consume
+
+        user = await User.objects.filter(email__iexact=email).afirst()
+        if user is None or user.is_active:
+            # Generic failure: never reveal whether the address exists or its
+            # state, and do not let a code flip an already-active account.
+            raise AuthenticationError("Invalid or expired code")
+        await consume(
+            user=user,
+            purpose=EmailChallengePurpose.REACTIVATE,
+            otp=otp,
+            email=user.email,
+        )
+        user.is_active = True
+        await user.asave(update_fields=["is_active"])
 
     @staticmethod
     async def delete_account(*, user, confirm_email: str) -> None:
