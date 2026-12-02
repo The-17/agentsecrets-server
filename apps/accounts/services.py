@@ -48,6 +48,29 @@ from .email_challenges import consume, issue
 logger = logging.getLogger("apps.accounts")
 
 
+def _seal_workspace_key(public_key: str) -> str:
+    """Seal a fresh workspace key to the user's X25519 public key.
+
+    There is no fallback path. Base64 of the Fernet key is the key itself, so
+    storing it in Membership.encrypted_workspace_key would hand the workspace
+    key to anyone who can read that column. Every failure raises inside the
+    caller's atomic block, which rolls back the user, workspace and membership
+    together. Both key-setup entry points must use this one helper.
+    """
+    try:
+        padded = public_key + "=" * (-len(public_key) % 4)
+        pk_bytes = base64.b64decode(padded, validate=True)
+    except Exception:
+        raise BodyValidationError("public_key", "must be valid base64") from None
+    if len(pk_bytes) != 32:
+        raise BodyValidationError("public_key", "must decode to a 32-byte X25519 public key")
+    try:
+        sealed = SealedBox(PublicKey(pk_bytes))
+        return base64.b64encode(sealed.encrypt(Fernet.generate_key())).decode("utf-8")
+    except Exception:
+        raise BodyValidationError("public_key", "cannot seal a workspace key to this key") from None
+
+
 class AccountService:
     """
     Domain service layer for User management and Authentication state transitions.
@@ -137,14 +160,7 @@ class AccountService:
                         owner=user,
                         type=WorkspaceType.PERSONAL,
                     )
-                    workspace_key = Fernet.generate_key()
-                    try:
-                        pk_bytes = base64.b64decode(public_key)
-                        sealed = SealedBox(PublicKey(pk_bytes))
-                        ewk = base64.b64encode(sealed.encrypt(workspace_key)).decode("utf-8")
-                    except Exception as e:
-                        logger.error("Failed to encrypt workspace key: %s", type(e).__name__)
-                        ewk = base64.b64encode(workspace_key).decode("utf-8")
+                    ewk = _seal_workspace_key(public_key)
 
                     Membership.objects.create(
                         user=user,
@@ -232,14 +248,7 @@ class AccountService:
                     owner=db_user,
                     type=WorkspaceType.PERSONAL,
                 )
-                workspace_key = Fernet.generate_key()
-                try:
-                    pk_bytes = base64.b64decode(public_key)
-                    sealed = SealedBox(PublicKey(pk_bytes))
-                    ewk = base64.b64encode(sealed.encrypt(workspace_key)).decode("utf-8")
-                except Exception as e:
-                    logger.error("Failed to encrypt workspace key: %s", type(e).__name__)
-                    ewk = base64.b64encode(workspace_key).decode("utf-8")
+                ewk = _seal_workspace_key(public_key)
                 Membership.objects.create(
                     user=db_user,
                     workspace=workspace,

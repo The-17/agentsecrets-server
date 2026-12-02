@@ -750,6 +750,12 @@ class AgentService:
             expires_at=expires_at,
             created_by=user,
         )
+        await ActivityLogService.record_target(
+            user=user, workspace_id=workspace_id, project_id=None,
+            action="agent_token.issued", target_type="agent_token",
+            target_id=token.id, target_name=token.label,
+            metadata={"agent_id": registration_id, "label": token.label, "environment": token.environment},
+        )
         return (
             raw_token,
             str(token.id),
@@ -776,7 +782,14 @@ class AgentService:
         token = await AgentToken.objects.filter(id=token_id, registration_id=registration_id).afirst()
         if not token:
             raise NotFoundError("Token not found")
+        label = token.label
         await token.adelete()
+        await ActivityLogService.record_target(
+            user=user, workspace_id=workspace_id, project_id=None,
+            action="agent_token.revoked", target_type="agent_token",
+            target_id=token_id, target_name=label,
+            metadata={"agent_id": registration_id, "label": label},
+        )
 
     @staticmethod
     async def bulk_delete_agent_tokens(
