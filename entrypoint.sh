@@ -34,10 +34,16 @@ else
     echo "RUN_MIGRATIONS is disabled; the schema is not being checked on this boot." >&2
 fi
 
-# Collect static files if requested
-if [ "$COLLECT_STATIC" = "true" ] || [ "$COLLECT_STATIC" = "1" ]; then
+# Collect static files on every boot unless explicitly disabled. Render's
+# Docker service has no build step that runs collectstatic, so making this
+# opt-in left the admin without CSS until someone remembered to set the env
+# var. Mirrors the migrations gate above: on by default, opt out for a
+# read-only replica with COLLECT_STATIC=false.
+if [ "${COLLECT_STATIC:-true}" != "false" ] && [ "${COLLECT_STATIC:-true}" != "0" ]; then
     echo "Collecting static files..."
     python manage.py collectstatic --noinput
+else
+    echo "COLLECT_STATIC is disabled; static files were not collected." >&2
 fi
 
 # Start the OPAQUE sidecar when it is configured. OPAQUE_SIDECAR_TOKEN and

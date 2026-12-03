@@ -256,10 +256,12 @@ services:
       - POSTGRES_HOST=db
       - POSTGRES_PORT=5432
       - POSTGRES_SSLMODE=disable
-      # Optional; entrypoint.sh applies migrations by default. Set to false
-      # only for a read-only replica.
+      # Optional; entrypoint.sh applies migrations and collects static files
+      # by default. Set either to false only for a read-only replica.
       - RUN_MIGRATIONS=true
       - COLLECT_STATIC=true
+      # No build step on Render runs collectstatic. The entrypoint does it on
+      # every boot, so the Django admin CSS works without extra config.
     volumes:
       - static_volume:/app/staticfiles
 
