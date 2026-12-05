@@ -143,6 +143,9 @@ class AccountService:
         def _create_user_and_workspace():
             with transaction.atomic():
                 user = User.objects.create_user(
+                    # Ensure vault_version is never None: the model has default=0,
+                    # but a mismatched Env creates a raw DB NOT NULL violation.
+                    vault_version=0,
                     key_salt=key_salt,
                     public_key=public_key,
                     encrypted_private_key=encrypted_private_key,
