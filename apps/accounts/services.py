@@ -705,12 +705,19 @@ class AccountService:
         return cooldown
 
     @staticmethod
-    async def request_email_change(*, user, new_email: str) -> None:
+    async def request_email_change(*, user, new_email: str) -> bool:
         """Store a pending email and send a verification code to it.
 
         Delivery goes through Brevo. Until BREVO_API_KEY is configured on the
         host the flow fails closed, so no pending address is stored that the
         user cannot confirm.
+
+        A repeat request for the address already pending is not an error. If
+        its code is still valid the request is a no-op (returns False), so the
+        user is never promised a second email that is not sent. Once that code
+        has expired the request re-issues it (returns True). The previous
+        implementation raised on every repeat, which permanently stranded any
+        account whose change was never confirmed.
         """
         # request.auth can carry deferred fields; touching them in an async
         # context would trigger a synchronous refresh. Re-fetch with the async
@@ -723,9 +730,6 @@ class AccountService:
         # change is confirmed (see the CLI email update command), so the change
         # is allowed for OPAQUE accounts.
 
-        if user.pending_email == new_email and user.pending_email:
-            raise BodyValidationError("email", "A change to that address is already pending")
-
         if new_email == user.email:
             raise BodyValidationError("email", "That is already your email")
 
@@ -736,6 +740,18 @@ class AccountService:
         ).exclude(pk=user.pk).aexists()
         if pending_taken:
             raise ConflictError("Email already registered")
+
+        if user.pending_email == new_email and user.pending_email:
+            challenge = await OneTimePassword.objects.filter(
+                user=user, purpose=EmailChallengePurpose.EMAIL_CHANGE
+            ).afirst()
+            if (
+                challenge is not None
+                and challenge.email == new_email
+                and challenge.expires_at is not None
+                and challenge.expires_at > timezone.now()
+            ):
+                return False
 
         await issue(
             user=user,
@@ -749,6 +765,23 @@ class AccountService:
         )
         user.pending_email = new_email
         await user.asave(update_fields=["pending_email"])
+        return True
+
+    @staticmethod
+    async def cancel_email_change(*, user) -> None:
+        """Drop a pending address change and its code.
+
+        Idempotent: cancelling when nothing is pending succeeds, so a stale UI
+        can always recover to a known state.
+        """
+        user = await User.objects.aget(pk=user.pk)
+        if not user.pending_email:
+            return
+        user.pending_email = None
+        await user.asave(update_fields=["pending_email"])
+        await OneTimePassword.objects.filter(
+            user=user, purpose=EmailChallengePurpose.EMAIL_CHANGE
+        ).adelete()
 
     @staticmethod
     async def confirm_email_change(*, user, new_email: str, otp: int) -> None:

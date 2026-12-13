@@ -223,8 +223,24 @@ class AuthController:
         auth=JWTAuth(),
     )
     async def update_email(self, request, data: UpdateEmailRequestSchema):
-        await AccountService.request_email_change(user=request.auth, new_email=data.new_email)
-        return CustomResponse.success(message="Verification code sent to your new address")
+        sent = await AccountService.request_email_change(
+            user=request.auth, new_email=data.new_email
+        )
+        message = (
+            "Verification code sent to your new address"
+            if sent
+            else "A verification code was already sent to your new address"
+        )
+        return CustomResponse.success(message=message)
+
+    @route.post(
+        "/update-email/cancel/",
+        response={200: SuccessResponse},
+        auth=JWTAuth(),
+    )
+    async def cancel_email(self, request):
+        await AccountService.cancel_email_change(user=request.auth)
+        return CustomResponse.success(message="Pending email change cancelled")
 
     @route.post(
         "/update-email/confirm/",
@@ -385,6 +401,9 @@ class AuthController:
                 "billing_id": billing_id,
                 "avatar": db_user.avatar_url or None,
                 "email_verified": db_user.is_email_verified,
+                # A change waiting for its code is otherwise invisible to the
+                # UI, which then shows a dead end instead of a resend/cancel.
+                "pending_email": db_user.pending_email or None,
                 # auth_methods walks social_identities, which is a sync query.
                 "opaque_enrolled": bool(
                     db_user.opaque_record and db_user.opaque_registered_at

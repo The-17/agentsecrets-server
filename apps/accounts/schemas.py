@@ -359,6 +359,7 @@ class UserSummarySchema(Schema):
     public_key: Optional[str] = None
     billing_id: Optional[str] = None
     email_verified: bool = False
+    pending_email: Optional[str] = None
     opaque_enrolled: bool = False
     avatar: Optional[str] = None
 

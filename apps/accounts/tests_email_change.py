@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from datetime import timedelta
+
 from asgiref.sync import async_to_sync
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from apps.accounts.models import OneTimePassword, User
+from apps.accounts.models import EmailChallengePurpose, OneTimePassword, User
 from apps.accounts.services import AccountService
 from apps.common.exceptions import (
     AuthenticationError,
@@ -114,6 +117,98 @@ class EmailChangeTests(TestCase):
         self.user.refresh_from_db()
         self.assertEqual(self.user.email, "new@example.com")
         self.assertIsNone(self.user.pending_email)
+
+    @override_settings(DEBUG=True)
+    def test_repeat_request_with_valid_code_is_a_noop(self):
+        # A repeat request for the address already pending used to raise
+        # forever, stranding an account whose code was never confirmed. While
+        # the code is still valid it must be a no-op, not an error and not a
+        # second email.
+        self.assertTrue(
+            async_to_sync(AccountService.request_email_change)(
+                user=self.user, new_email="new@example.com"
+            )
+        )
+        first = OneTimePassword.objects.get(user=self.user)
+
+        sent = async_to_sync(AccountService.request_email_change)(
+            user=self.user, new_email="new@example.com"
+        )
+
+        self.assertFalse(sent)
+        self.assertEqual(OneTimePassword.objects.filter(user=self.user).count(), 1)
+        again = OneTimePassword.objects.get(user=self.user)
+        self.assertEqual(again.code, first.code)
+        self.assertGreater(again.expires_at, timezone.now())
+
+    @override_settings(DEBUG=True)
+    def test_repeat_request_after_expiry_reissues_code(self):
+        async_to_sync(AccountService.request_email_change)(
+            user=self.user, new_email="new@example.com"
+        )
+        stale = OneTimePassword.objects.get(user=self.user)
+        stale.expires_at = timezone.now() - timedelta(minutes=1)
+        stale.save(update_fields=["expires_at"])
+
+        sent = async_to_sync(AccountService.request_email_change)(
+            user=self.user, new_email="new@example.com"
+        )
+
+        self.assertTrue(sent)
+        refreshed = OneTimePassword.objects.get(user=self.user)
+        self.assertGreater(refreshed.expires_at, timezone.now())
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.pending_email, "new@example.com")
+
+    @override_settings(DEBUG=True)
+    def test_cancel_clears_pending_and_code(self):
+        async_to_sync(AccountService.request_email_change)(
+            user=self.user, new_email="new@example.com"
+        )
+        async_to_sync(AccountService.cancel_email_change)(user=self.user)
+
+        self.user.refresh_from_db()
+        self.assertIsNone(self.user.pending_email)
+        self.assertFalse(
+            OneTimePassword.objects.filter(
+                user=self.user, purpose=EmailChallengePurpose.EMAIL_CHANGE
+            ).exists()
+        )
+
+    def test_cancel_when_nothing_pending_is_idempotent(self):
+        async_to_sync(AccountService.cancel_email_change)(user=self.user)
+        self.user.refresh_from_db()
+        self.assertIsNone(self.user.pending_email)
+
+    @override_settings(DEBUG=True)
+    def test_repeat_route_returns_success_not_conflict(self):
+        token = self._token(self.user)
+        for _ in range(2):
+            resp = self.client.post(
+                "/api/auth/update-email/",
+                data={"new_email": "new@example.com"},
+                content_type="application/json",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+            self.assertEqual(resp.status_code, 200)
+
+    @override_settings(DEBUG=True)
+    def test_cancel_route_clears_pending(self):
+        token = self._token(self.user)
+        async_to_sync(AccountService.request_email_change)(
+            user=self.user, new_email="new@example.com"
+        )
+        resp = self.client.post(
+            "/api/auth/update-email/cancel/",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertIsNone(self.user.pending_email)
+
+    def test_cancel_route_requires_jwt(self):
+        resp = self.client.post("/api/auth/update-email/cancel/")
+        self.assertEqual(resp.status_code, 401)
 
     def test_route_requires_jwt(self):
         # No auth header: the JWTAuth wall must reject.
