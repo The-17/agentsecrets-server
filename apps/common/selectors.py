@@ -11,7 +11,12 @@ class HealthSelector:
     """
 
     CACHE_KEY = "status_check_result"
-    CACHE_TIMEOUT_SECONDS = 10
+    # The diagnostic creates and deletes rows, so its cache exists to stop a
+    # status page or a probe from re-running it. Each worker holds its own copy
+    # (in-process cache), so the interval is per worker. 60s keeps a 30s probe
+    # from re-running the pipeline on every hit without making the status page
+    # notably stale; pass ?fresh=true to bypass it.
+    CACHE_TIMEOUT_SECONDS = 60
 
     @classmethod
     async def get_system_status(cls, fresh: bool = False) -> Tuple[int, Dict[str, Any]]:

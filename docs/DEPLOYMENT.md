@@ -213,7 +213,7 @@ USER appuser
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:8000/api/status/health/ || exit 1
+    CMD curl -f http://localhost:8000/api/status/live/ || exit 1
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 
@@ -332,5 +332,5 @@ curl -fsS -X POST https://api.agentsecrets.yourcompany.com/telemetry/internal/co
 ## 7. Health Probes & Monitoring
 
 Configure load balancers and Kubernetes health probes against:
-- **Liveness & Readiness**: `GET /api/status/health/` (or `GET /api/status/`)
-- Returns `200 OK` when all subsystem diagnostic pipelines (Database, Functional, Cache, Filesystem, Encryption) pass, or `503 Service Unavailable` on degraded state.
+- **Liveness & Readiness**: `GET /api/status/live/` - a single read-only `SELECT 1`, `200 OK` or `503`. Cheap enough to run every few seconds, and it never writes.
+- **Deep diagnostic**: `GET /api/status/health/` (or `GET /api/status/`) - runs the full subsystem diagnostic (Database, Functional, Cache, Filesystem, Encryption) and returns `200 OK` or `503 Service Unavailable`. It creates and deletes rows to prove each subsystem works, so point operator dashboards and alerts here, not a 30-second container probe. Cached 60s; `?fresh=true` bypasses the cache.

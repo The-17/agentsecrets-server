@@ -1,4 +1,5 @@
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+from django.db import OperationalError
 from django.test import TestCase, override_settings
 from django.core.cache import cache
 
@@ -159,3 +160,55 @@ class StatusEndpointTests(TestCase):
         self.assertEqual(data["status"], "unhealthy")
         self.assertEqual(data["components"]["filesystem"]["status"], "unhealthy")
         self.assertIn("Disk read error", data["components"]["filesystem"]["details"]["error"])
+
+
+class LivenessEndpointTests(TestCase):
+    """The container probe must be cheap and read-only.
+
+    /api/status/health/ proves every subsystem works by creating and deleting
+    users, workspaces, invites, secrets, agents and tokens. That is right for an
+    operator and wrong for a probe that fires every 30 seconds, so the Dockerfile
+    HEALTHCHECK points at /api/status/live/ instead. These tests hold that line.
+    """
+
+    @patch(
+        "apps.common.services.health.SystemHealthService.diagnose_system",
+        side_effect=AssertionError("liveness must not run the deep diagnostic"),
+    )
+    def test_live_never_runs_the_mutating_pipeline(self, mock_diagnose):
+        response = self.client.get("/api/status/live/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+        mock_diagnose.assert_not_called()
+
+    def test_live_writes_nothing(self):
+        from apps.accounts.models import User
+
+        before = User.objects.count()
+        response = self.client.get("/api/status/live/")
+        after = User.objects.count()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(before, after)
+
+    def test_live_reports_503_when_the_database_is_unreachable(self):
+        broken = MagicMock()
+        broken.cursor.side_effect = OperationalError("connection refused")
+
+        with patch("apps.common.views.connection", broken):
+            response = self.client.get("/api/status/live/")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"status": "unavailable"})
+
+    def test_deep_diagnostic_cache_outlives_the_probe_interval(self):
+        """A 30s probe must hit the cache, not re-run the write pipeline.
+
+        The cache is per process, so with N workers the pipeline can still run N
+        times per interval. 60s is the floor that makes the interval achievable.
+        """
+        from apps.common.selectors import HealthSelector
+
+        self.assertGreaterEqual(HealthSelector.CACHE_TIMEOUT_SECONDS, 30)
+

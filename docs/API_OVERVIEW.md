@@ -72,7 +72,8 @@ Authorization: Bearer <CRON_SECRET>
 
 ### System & Health
 - `GET /api/status/` - Full system diagnostic status (Database, Encryption, Disk, Cache).
-- `GET /api/status/health/` - Lightweight Kubernetes / Load Balancer probe alias.
+- `GET /api/status/health/` - Alias for the full diagnostic. It creates and deletes rows to prove every subsystem works, so it is for operators and status pages, not a frequent probe. Cached 60s; add `?fresh=true` to bypass.
+- `GET /api/status/live/` - Liveness probe for containers and load balancers. One read-only `SELECT 1`, returns 200 or 503. This is what the Dockerfile `HEALTHCHECK` calls.
 
 ### Accounts & Authentication
 - `POST /api/auth/register/` - Register account and store public key + encrypted private key envelope.

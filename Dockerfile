@@ -77,8 +77,12 @@ USER appuser
 EXPOSE 8000
 
 # Health check
+# Liveness only. The deep diagnostic at /api/status/health/ creates and deletes
+# rows to prove every subsystem works, which is wrong for a probe that runs every
+# 30s: it costs a full write pipeline and turns a transient database blip into a
+# restart against --retries=3. /api/status/live/ is one read-only SELECT 1.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:8000/api/status/health/ || exit 1
+    CMD curl -f http://localhost:8000/api/status/live/ || exit 1
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 
