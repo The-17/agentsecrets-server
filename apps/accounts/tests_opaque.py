@@ -10,14 +10,15 @@ from unittest.mock import Mock, patch
 
 from asgiref.sync import async_to_sync
 from django.contrib.auth import authenticate as dj_authenticate
-from django.test import TestCase, override_settings
+from django.core.cache import cache
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from .models import OpaqueLoginChallenge, User
 from apps.common.exceptions import AuthenticationError, OpaqueUnavailableError
 
 from .opaque import Sidecar, SidecarAuthError, SidecarError
-from .opaque_services import OpaqueService
+from .opaque_services import HEALTH_CACHE_KEY, OpaqueService
 
 
 class AuthMethodStateTests(TestCase):
@@ -132,6 +133,49 @@ class OpaqueUnavailableTests(TestCase):
         # The v2 split-share vault is accepted additively; clients gate the
         # v1 -> v2 migration on this capability so it can be paused in rollout.
         self.assertTrue(data["vault_v2"])
+
+
+class SidecarHealthCacheTests(SimpleTestCase):
+    """The health probe is cached and only ever feeds the capabilities flag."""
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    @staticmethod
+    def _service(probe: bool):
+        service = OpaqueService()
+        sidecar = Mock()
+        sidecar.check_health.return_value = probe
+        service._sidecar = sidecar
+        return service, sidecar
+
+    @override_settings(
+        OPAQUE_SIDECAR_URL="http://127.0.0.1:8790",
+        OPAQUE_SIDECAR_TOKEN="test-token",
+    )
+    async def test_probe_runs_once_per_cache_window(self):
+        service, sidecar = self._service(True)
+        self.assertTrue(await service.healthy())
+        self.assertTrue(await service.healthy())
+        sidecar.check_health.assert_called_once()
+
+    @override_settings(
+        OPAQUE_SIDECAR_URL="http://127.0.0.1:8790",
+        OPAQUE_SIDECAR_TOKEN="test-token",
+    )
+    async def test_a_failed_probe_is_cached_too(self):
+        # Caching only successes would pay the 2s probe timeout on every request
+        # during an outage, which is when the server can least afford it.
+        service, sidecar = self._service(False)
+        self.assertFalse(await service.healthy())
+        self.assertFalse(await service.healthy())
+        sidecar.check_health.assert_called_once()
+
+    @override_settings(OPAQUE_SIDECAR_URL="", OPAQUE_SIDECAR_TOKEN="")
+    async def test_unconfigured_server_never_probes_or_caches(self):
+        self.assertFalse(await OpaqueService().healthy())
+        self.assertIsNone(cache.get(HEALTH_CACHE_KEY))
 
 
 class ChallengeLifecycleTests(TestCase):

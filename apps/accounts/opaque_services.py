@@ -11,6 +11,7 @@ from datetime import timedelta
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 
@@ -23,6 +24,12 @@ logger = logging.getLogger("apps.accounts")
 CHALLENGE_TTL = timedelta(seconds=120)
 CHALLENGE_WINDOW = timedelta(minutes=15)
 MAX_CHALLENGES_PER_WINDOW = 10
+
+# Cache key and lifetime for the sidecar health probe. Short enough that a real
+# outage is reported within seconds, long enough to stop paying for the probe on
+# every capabilities call.
+HEALTH_CACHE_KEY = "opaque:sidecar-health"
+HEALTH_CACHE_TTL = 10
 
 
 class OpaqueService:
@@ -54,12 +61,31 @@ class OpaqueService:
         return self.sidecar.decode_base64(value)
 
     async def healthy(self) -> bool:
+        """Whether the sidecar answers its health probe.
+
+        The only consumer is the public `capabilities` flag, which tells a client
+        whether to attempt the OPAQUE exchange. It gates no authorization
+        decision: an enrolled account is refused password login by its own
+        record, and a login against a downed sidecar fails closed with 503. So
+        this answer can be briefly stale without admitting anything, and caching
+        it removes a blocking localhost round trip (up to the 2s probe timeout)
+        from every capabilities call.
+
+        Both outcomes are cached. Caching only successes would pay the full
+        timeout on every request during an outage, which is when the server can
+        least afford it.
+        """
         if not self.enabled:
             return False
+        cached = cache.get(HEALTH_CACHE_KEY)
+        if cached is not None:
+            return cached
         try:
-            return await sync_to_async(self.sidecar.check_health)()
+            result = await sync_to_async(self.sidecar.check_health)()
         except Exception:
-            return False
+            result = False
+        cache.set(HEALTH_CACHE_KEY, result, HEALTH_CACHE_TTL)
+        return result
 
     # -- registration ---------------------------------------------------
 
