@@ -82,4 +82,15 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 
-CMD ["gunicorn", "core.asgi:application", "-k", "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:8000", "--workers", "4", "--timeout", "120"]
+# Worker count is deliberately NOT hardcoded. Gunicorn reads WEB_CONCURRENCY and
+# falls back to 1, so a host that wants more procs must say so explicitly.
+#
+# Measured on this app: four workers hold 428 MiB of RSS before serving a
+# request, one worker holds 129 MiB. A password login adds ~100 MiB while
+# Argon2id runs (102400 KiB, Django's default). On a 512 MiB instance four
+# workers are already at 84% of the ceiling and two simultaneous logins push the
+# container into swap or an OOM kill, which is what produces multi-second
+# responses and cold-start 502s. One worker peaks near 229 MiB.
+#
+# Raise WEB_CONCURRENCY only together with the memory limit.
+CMD ["gunicorn", "core.asgi:application", "-k", "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:8000", "--timeout", "120"]

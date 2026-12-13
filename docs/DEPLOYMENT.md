@@ -142,8 +142,17 @@ Run with zero-knowledge credential injection:
 agentsecrets env -- gunicorn core.asgi:application \
   -k uvicorn.workers.UvicornWorker \
   --bind 0.0.0.0:8000 \
-  --workers 4 \
   --timeout 120
+```
+
+Worker count comes from `WEB_CONCURRENCY`, which gunicorn reads and which
+defaults to 1. Size it to memory, not to CPU: each worker holds roughly 100 MiB
+of RSS, and a password login adds about 100 MiB more while Argon2id runs. Four
+workers need roughly 500 MiB before serving a request, so a 512 MiB instance
+must stay at one or two. Raise it only together with the memory limit:
+
+```bash
+WEB_CONCURRENCY=4 agentsecrets env -- gunicorn core.asgi:application ...
 ```
 
 ---
@@ -208,8 +217,13 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 
-CMD ["gunicorn", "core.asgi:application", "-k", "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:8000", "--workers", "4", "--timeout", "120"]
+CMD ["gunicorn", "core.asgi:application", "-k", "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:8000", "--timeout", "120"]
 ```
+
+The image deliberately omits `--workers`. Gunicorn reads `WEB_CONCURRENCY`
+(default 1), so the same image runs on a 512 MiB box and on a large one, and the
+deployment environment decides. Size it to memory: about 100 MiB of RSS per
+worker plus about 100 MiB for an in-flight Argon2id password hash.
 
 ### `docker-compose.yml`:
 ```yaml

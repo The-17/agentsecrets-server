@@ -129,6 +129,19 @@ else:
             'HOST': config('POSTGRES_HOST', default='localhost'),
             'PORT': config('POSTGRES_PORT', default='5432'),
             'OPTIONS': db_options,
+            # Reuse connections between requests. Postgres is reached over TLS
+            # through a pooler, and Django's default of 0 opens a fresh
+            # connection per request: a TCP connect plus a TLS handshake on
+            # every single call. That is the largest avoidable per-request cost
+            # on a slow instance, and it scales with the number of sequential
+            # requests a page makes.
+            #
+            # Health checks make reuse safe: Django runs a cheap probe before
+            # handing a connection out and reopens it if the server or the
+            # pooler dropped it, so an idle or restarted database cannot serve a
+            # stale connection to a request.
+            'CONN_MAX_AGE': config('POSTGRES_CONN_MAX_AGE', default=60, cast=int),
+            'CONN_HEALTH_CHECKS': True,
         }
     }
 
