@@ -60,6 +60,27 @@ from .opaque_services import OpaqueService
 logger = logging.getLogger("apps.accounts")
 
 
+async def _email_change_expiry(user) -> str | None:
+    """ISO expiry of the code for the address currently pending, if any.
+
+    Read-only and async: this runs inside the async ``/me/`` view. A legacy
+    challenge with no expiry, or one sent to a different address, is reported
+    as absent so the client treats it as expired rather than valid forever.
+    """
+    if not user.pending_email:
+        return None
+    from .models import EmailChallengePurpose, OneTimePassword
+
+    challenge = await OneTimePassword.objects.filter(
+        user=user,
+        purpose=EmailChallengePurpose.EMAIL_CHANGE,
+        email=user.pending_email,
+    ).afirst()
+    if challenge is None or challenge.expires_at is None:
+        return None
+    return challenge.expires_at.isoformat()
+
+
 @api_controller("/auth/opaque", tags=["Auth OPAQUE"], auth=None)
 class OpaqueController:
     """
@@ -234,6 +255,20 @@ class AuthController:
         return CustomResponse.success(message=message)
 
     @route.post(
+        "/update-email/resend/",
+        response={200: SuccessResponse, 422: ErrorResponse},
+        auth=JWTAuth(),
+    )
+    async def resend_email_change_code(self, request):
+        """Send a fresh code to the address already pending.
+
+        The old code is replaced by ``issue``, so a user who lost it is never
+        told a new email is on its way when nothing was sent.
+        """
+        await AccountService.resend_email_change(user=request.auth)
+        return CustomResponse.success(message="New verification code sent")
+
+    @route.post(
         "/update-email/cancel/",
         response={200: SuccessResponse},
         auth=JWTAuth(),
@@ -404,6 +439,10 @@ class AuthController:
                 # A change waiting for its code is otherwise invisible to the
                 # UI, which then shows a dead end instead of a resend/cancel.
                 "pending_email": db_user.pending_email or None,
+                # The UI needs the real expiry to decide which action is
+                # primary. A missing challenge or a legacy row with no expiry
+                # is reported as null and treated as expired, never as valid.
+                "pending_email_expires_at": await _email_change_expiry(db_user),
                 # auth_methods walks social_identities, which is a sync query.
                 "opaque_enrolled": bool(
                     db_user.opaque_record and db_user.opaque_registered_at

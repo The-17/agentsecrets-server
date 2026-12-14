@@ -11,6 +11,7 @@ from apps.accounts.models import EmailChallengePurpose, OneTimePassword, User
 from apps.accounts.services import AccountService
 from apps.common.exceptions import (
     AuthenticationError,
+    BodyValidationError,
     ConflictError,
 )
 
@@ -240,3 +241,98 @@ class EmailChangeTests(TestCase):
         self.assertEqual(resp2.status_code, 200)
         self.user.refresh_from_db()
         self.assertEqual(self.user.email, "new@example.com")
+
+
+class EmailChangeResendTests(TestCase):
+    @override_settings(DEBUG=True)
+    def test_resend_replaces_the_live_code_without_changing_the_address(self):
+        user = self._user()
+        async_to_sync(AccountService.request_email_change)(
+            user=user, new_email="new@example.com"
+        )
+        old = OneTimePassword.objects.get(user=user).code
+
+        async_to_sync(AccountService.resend_email_change)(user=user)
+
+        fresh = OneTimePassword.objects.get(user=user)
+        user.refresh_from_db()
+        self.assertEqual(user.pending_email, "new@example.com")
+        self.assertEqual(fresh.email, "new@example.com")
+        self.assertNotEqual(fresh.code, old)
+        self.assertGreater(fresh.expires_at, timezone.now())
+
+    def test_resend_without_a_pending_change_fails_closed(self):
+        with self.assertRaises(BodyValidationError):
+            async_to_sync(AccountService.resend_email_change)(user=self._user())
+
+    @override_settings(DEBUG=True)
+    def test_resend_route_requires_jwt_and_rejects_when_nothing_is_pending(self):
+        self.assertEqual(
+            self.client.post("/api/auth/update-email/resend/").status_code, 401
+        )
+        user = self._user()
+        resp = self.client.post(
+            "/api/auth/update-email/resend/",
+            HTTP_AUTHORIZATION=f"Bearer {self._token(user)}",
+        )
+        self.assertEqual(resp.status_code, 422)
+
+    @override_settings(DEBUG=True)
+    def test_resend_route_sends_a_new_code(self):
+        user = self._user()
+        async_to_sync(AccountService.request_email_change)(
+            user=user, new_email="new@example.com"
+        )
+        old = OneTimePassword.objects.get(user=user).code
+        resp = self.client.post(
+            "/api/auth/update-email/resend/",
+            HTTP_AUTHORIZATION=f"Bearer {self._token(user)}",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotEqual(OneTimePassword.objects.get(user=user).code, old)
+
+    @override_settings(DEBUG=True)
+    def test_me_exposes_pending_address_and_real_expiry(self):
+        user = self._user()
+        async_to_sync(AccountService.request_email_change)(
+            user=user, new_email="new@example.com"
+        )
+        resp = self.client.get(
+            "/api/auth/me/", HTTP_AUTHORIZATION=f"Bearer {self._token(user)}"
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()["data"]
+        self.assertEqual(data["pending_email"], "new@example.com")
+        self.assertIsNotNone(data["pending_email_expires_at"])
+
+    @override_settings(DEBUG=True)
+    def test_me_reports_no_expiry_after_cancel(self):
+        user = self._user()
+        async_to_sync(AccountService.request_email_change)(
+            user=user, new_email="new@example.com"
+        )
+        token = self._token(user)
+        self.client.post(
+            "/api/auth/update-email/cancel/", HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        data = self.client.get(
+            "/api/auth/me/", HTTP_AUTHORIZATION=f"Bearer {token}"
+        ).json()["data"]
+        self.assertIsNone(data["pending_email"])
+        self.assertIsNone(data["pending_email_expires_at"])
+
+    @staticmethod
+    def _user() -> User:
+        user = User.objects.create_user(
+            first_name="A",
+            last_name="B",
+            email="old@example.com",
+            password="password123",
+        )
+        user.is_email_verified = True
+        user.save()
+        return user
+
+    @staticmethod
+    def _token(user: User) -> str:
+        return str(RefreshToken.for_user(user).access_token)

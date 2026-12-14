@@ -360,6 +360,7 @@ class UserSummarySchema(Schema):
     billing_id: Optional[str] = None
     email_verified: bool = False
     pending_email: Optional[str] = None
+    pending_email_expires_at: Optional[str] = None
     opaque_enrolled: bool = False
     avatar: Optional[str] = None
 

@@ -768,6 +768,32 @@ class AccountService:
         return True
 
     @staticmethod
+    async def resend_email_change(*, user) -> None:
+        """Issue a fresh code for the address already pending.
+
+        Distinct from ``request_email_change``: that method deliberately no-ops
+        while a code is valid, which is correct for a repeated form submit but
+        wrong for an explicit "send a new code" click. ``issue`` replaces the
+        one active challenge for the user, so the old code stops working.
+
+        A pending address is required. Cancelling is the way to target a
+        different address; this endpoint never widens what the user can change.
+        """
+        user = await User.objects.aget(pk=user.pk)
+        if not user.pending_email:
+            raise BodyValidationError("email", "No pending change to resend")
+        await issue(
+            user=user,
+            email=user.pending_email,
+            purpose=EmailChallengePurpose.EMAIL_CHANGE,
+            subject="Your AgentSecrets email change code",
+            body=(
+                "Your verification code is {code}. "
+                "It expires in 15 minutes. If you did not request this, ignore this email."
+            ),
+        )
+
+    @staticmethod
     async def cancel_email_change(*, user) -> None:
         """Drop a pending address change and its code.
 
