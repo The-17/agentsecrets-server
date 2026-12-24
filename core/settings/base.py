@@ -271,9 +271,10 @@ OAUTH_ISSUER_BASE_URL = config(
     "OAUTH_ISSUER_BASE_URL", default=config("PUBLIC_BASE_URL", default="")
 )
 
-# This origin is also the only origin accepted for browser login handoffs.
+# Website-hosted OAuth sign-in and consent experience. This origin is also the
+# only origin accepted for browser login handoffs.
 OAUTH_WEB_LOGIN_URL = config(
-    "OAUTH_WEB_LOGIN_URL", default="https://cloud.agentsecrets.tech/login"
+    "OAUTH_WEB_LOGIN_URL", default="https://cloud.agentsecrets.tech/oauth/authorize"
 )
 
 # Social login (Google / GitHub) — v4 identity providers. Fail closed: when the

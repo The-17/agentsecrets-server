@@ -264,27 +264,27 @@ class OAuthLoginTests(TestCase):
             "code_challenge_method": "S256",
         }
 
-    def _login_via_handoff(self):
-        """Run the browser-bound cloud login handoff."""
+    def _start_handoff(self):
         start = self.client.get("/oauth/authorize", data=self.params)
         self.assertEqual(start.status_code, 302)
-        ticket = parse_qs(urlparse(start["Location"]).query)["oauth"][0]
-        token = str(RefreshToken.for_user(self.user).access_token)
-        response = self.client.post("/oauth/handoff", data={"handoff": ticket, "assertion": token},
-                                    HTTP_ORIGIN="https://cloud.agentsecrets.tech")
-        self.assertEqual(response.status_code, 303)
-        self.assertNotIn(token, response["Location"])
-        return self.client.get(response["Location"])
+        loc = urlparse(start["Location"])
+        self.assertEqual(loc.path, "/oauth/authorize")
+        query = parse_qs(loc.query)
+        return query["oauth"][0], str(RefreshToken.for_user(self.user).access_token)
+
+    def _decide(self, handoff, token, action="approve", client=None):
+        return (client or self.client).post(
+            "/oauth/handoff",
+            data={"handoff": handoff, "assertion": token, "action": action},
+            HTTP_ORIGIN="https://cloud.agentsecrets.tech",
+        )
 
     def _approve(self, params=None):
-        """Run login + approve; return the authorization code."""
-        params = params or self.params
-        consent = self._login_via_handoff()
-        self.assertEqual(consent.status_code, 200)
-        approve_res = self.client.post("/oauth/authorize", data={
-            **params, "action": "approve",
-        })
-        self.assertEqual(approve_res.status_code, 302)
+        """Run the website handoff + approve; return the authorization code."""
+        handoff, token = self._start_handoff()
+        approve_res = self._decide(handoff, token, "approve")
+        self.assertEqual(approve_res.status_code, 303)
+        self.assertNotIn(token, approve_res["Location"])
         location = approve_res["Location"]
         self.assertTrue(location.startswith(self.CALLBACK + "?"), location)
         query = parse_qs(urlparse(location).query)
@@ -350,9 +350,9 @@ class OAuthLoginTests(TestCase):
         self.assertEqual(me.json()["data"]["email"], "oauth@example.com")
 
     def test_deny_redirects_with_error(self):
-        self._login_via_handoff()
-        res = self.client.post("/oauth/authorize", data={**self.params, "action": "deny"})
-        self.assertEqual(res.status_code, 302)
+        handoff, token = self._start_handoff()
+        res = self._decide(handoff, token, "deny")
+        self.assertEqual(res.status_code, 303)
         query = parse_qs(urlparse(res["Location"]).query)
         self.assertEqual(query.get("error"), ["access_denied"])
 
@@ -394,22 +394,23 @@ class OAuthLoginTests(TestCase):
         }, content_type="application/json")
         self.assertEqual(again.status_code, 401)
 
-    def test_password_login_form_is_removed(self):
-        res = self.client.post("/oauth/authorize", data={
-            **self.params, "action": "login",
-            "email": "oauth@example.com", "password": "WrongPassword123!",
-        })
-        self.assertEqual(res.status_code, 400)
-        self.assertNotIn(b"Invalid email or password", res.content)
+    def test_no_bespoke_consent_html_or_password_form(self):
+        res = self.client.get("/oauth/authorize", data=self.params)
+        self.assertEqual(res.status_code, 302)
         self.assertNotIn(b"name='password'", res.content)
+        self.assertNotIn(b"as-card", res.content)
+        self.assertEqual(urlparse(res["Location"]).path, "/oauth/authorize")
 
-    @override_settings(OAUTH_WEB_LOGIN_URL="https://cloud.agentsecrets.tech/login")
-    def test_authorize_hands_off_to_cloud_login(self):
+    @override_settings(OAUTH_WEB_LOGIN_URL="https://cloud.agentsecrets.tech/oauth/authorize")
+    def test_authorize_hands_off_to_cloud_oauth_page(self):
         res = self.client.get("/oauth/authorize", data=self.params)
         self.assertEqual(res.status_code, 302)
         loc = urlparse(res["Location"])
-        self.assertEqual(loc.scheme + "://" + loc.netloc + loc.path, "https://cloud.agentsecrets.tech/login")
-        self.assertTrue(parse_qs(loc.query).get("oauth"))
+        self.assertEqual(loc.scheme + "://" + loc.netloc + loc.path,
+                         "https://cloud.agentsecrets.tech/oauth/authorize")
+        query = parse_qs(loc.query)
+        self.assertTrue(query.get("oauth"))
+        self.assertEqual(query.get("client"), ["AgentSecrets MCP Bridge"])
 
     def test_handoff_rejects_bad_ticket_and_assertion(self):
         self.assertEqual(
@@ -434,7 +435,7 @@ class OAuthLoginTests(TestCase):
         start = browser.get("/oauth/authorize", self.params)
         handoff = parse_qs(urlparse(start["Location"]).query)["oauth"][0]
         access = RefreshToken.for_user(self.user).access_token
-        payload = {"handoff": handoff, "assertion": str(access)}
+        payload = {"handoff": handoff, "assertion": str(access), "action": "approve"}
         origin = {"HTTP_ORIGIN": "https://cloud.agentsecrets.tech"}
         self.assertEqual(Client().post("/oauth/handoff", payload, **origin).status_code, 400)
         self.assertEqual(browser.post("/oauth/handoff", payload).status_code, 403)
@@ -445,13 +446,11 @@ class OAuthLoginTests(TestCase):
         response = browser.post("/oauth/handoff", payload, **origin)
         self.assertEqual(response.status_code, 303)
         self.assertIn("no-store", response["Cache-Control"])
+        self.assertTrue(response["Location"].startswith(self.CALLBACK + "?"))
         self.assertEqual(browser.post("/oauth/handoff", payload, **origin).status_code, 400)
-        consent = browser.get(response["Location"])
-        self.assertEqual(consent.status_code, 200)
-        self.assertEqual(browser.post("/oauth/authorize", {**self.params, "action": "approve"}).status_code, 403)
-        csrf = browser.cookies["csrftoken"].value
-        approved = browser.post("/oauth/authorize", {**self.params, "action": "approve", "csrfmiddlewaretoken": csrf})
-        self.assertEqual(approved.status_code, 302)
+        code = parse_qs(urlparse(response["Location"]).query)["code"][0]
+        verifier, _ = _pkce_pair()
+        self.assertEqual(self._exchange(code, verifier=verifier).status_code, 200)
         other = Client()
         start = other.get("/oauth/authorize", self.params)
         handoff = parse_qs(urlparse(start["Location"]).query)["oauth"][0]
