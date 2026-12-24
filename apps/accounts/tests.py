@@ -6,6 +6,7 @@ from urllib.parse import urlparse, parse_qs
 from cryptography.fernet import Fernet
 from nacl.public import PrivateKey
 from django.test import TestCase, override_settings
+from rest_framework_simplejwt.tokens import RefreshToken
 from apps.accounts.models import User
 from apps.workspaces.models import Workspace, Membership, WorkspaceType, MembershipRole
 
@@ -263,14 +264,23 @@ class OAuthLoginTests(TestCase):
             "code_challenge_method": "S256",
         }
 
+    def _login_via_handoff(self):
+        """Run the browser-bound cloud login handoff."""
+        start = self.client.get("/oauth/authorize", data=self.params)
+        self.assertEqual(start.status_code, 302)
+        ticket = parse_qs(urlparse(start["Location"]).query)["oauth"][0]
+        token = str(RefreshToken.for_user(self.user).access_token)
+        response = self.client.post("/oauth/handoff", data={"handoff": ticket, "assertion": token},
+                                    HTTP_ORIGIN="https://cloud.agentsecrets.tech")
+        self.assertEqual(response.status_code, 303)
+        self.assertNotIn(token, response["Location"])
+        return self.client.get(response["Location"])
+
     def _approve(self, params=None):
         """Run login + approve; return the authorization code."""
         params = params or self.params
-        login_res = self.client.post("/oauth/authorize", data={
-            **params, "action": "login",
-            "email": "oauth@example.com", "password": "OauthPassword123!",
-        })
-        self.assertEqual(login_res.status_code, 200)
+        consent = self._login_via_handoff()
+        self.assertEqual(consent.status_code, 200)
         approve_res = self.client.post("/oauth/authorize", data={
             **params, "action": "approve",
         })
@@ -340,10 +350,7 @@ class OAuthLoginTests(TestCase):
         self.assertEqual(me.json()["data"]["email"], "oauth@example.com")
 
     def test_deny_redirects_with_error(self):
-        self.client.post("/oauth/authorize", data={
-            **self.params, "action": "login",
-            "email": "oauth@example.com", "password": "OauthPassword123!",
-        })
+        self._login_via_handoff()
         res = self.client.post("/oauth/authorize", data={**self.params, "action": "deny"})
         self.assertEqual(res.status_code, 302)
         query = parse_qs(urlparse(res["Location"]).query)
@@ -387,10 +394,77 @@ class OAuthLoginTests(TestCase):
         }, content_type="application/json")
         self.assertEqual(again.status_code, 401)
 
-    def test_wrong_password_shows_login_error(self):
+    def test_password_login_form_is_removed(self):
         res = self.client.post("/oauth/authorize", data={
             **self.params, "action": "login",
             "email": "oauth@example.com", "password": "WrongPassword123!",
         })
-        self.assertEqual(res.status_code, 200)
-        self.assertIn(b"Invalid email or password", res.content)
+        self.assertEqual(res.status_code, 400)
+        self.assertNotIn(b"Invalid email or password", res.content)
+        self.assertNotIn(b"name='password'", res.content)
+
+    @override_settings(OAUTH_WEB_LOGIN_URL="https://cloud.agentsecrets.tech/login")
+    def test_authorize_hands_off_to_cloud_login(self):
+        res = self.client.get("/oauth/authorize", data=self.params)
+        self.assertEqual(res.status_code, 302)
+        loc = urlparse(res["Location"])
+        self.assertEqual(loc.scheme + "://" + loc.netloc + loc.path, "https://cloud.agentsecrets.tech/login")
+        self.assertTrue(parse_qs(loc.query).get("oauth"))
+
+    def test_handoff_rejects_bad_ticket_and_assertion(self):
+        self.assertEqual(
+            self.client.get("/oauth/authorize", data={"ticket": "tampered"}).status_code,
+            400,
+        )
+        start = self.client.get("/oauth/authorize", data=self.params)
+        ticket = parse_qs(urlparse(start["Location"]).query)["oauth"][0]
+        self.assertEqual(
+            self.client.post("/oauth/handoff", data={"handoff": ticket, "assertion": "bad.jwt.value"},
+                             HTTP_ORIGIN="https://cloud.agentsecrets.tech").status_code,
+            401,
+        )
+
+    def test_handoff_binding_origin_expiry_replay_and_recovery(self):
+        from datetime import timedelta
+        from django.test import Client
+        from django.utils import timezone
+        from .models import OAuthBrowserHandoff
+
+        browser = Client(enforce_csrf_checks=True)
+        start = browser.get("/oauth/authorize", self.params)
+        handoff = parse_qs(urlparse(start["Location"]).query)["oauth"][0]
+        access = RefreshToken.for_user(self.user).access_token
+        payload = {"handoff": handoff, "assertion": str(access)}
+        origin = {"HTTP_ORIGIN": "https://cloud.agentsecrets.tech"}
+        self.assertEqual(Client().post("/oauth/handoff", payload, **origin).status_code, 400)
+        self.assertEqual(browser.post("/oauth/handoff", payload).status_code, 403)
+        self.assertEqual(browser.post("/oauth/handoff", payload, HTTP_ORIGIN="https://evil.example").status_code, 403)
+        access["recovery"] = True
+        self.assertEqual(browser.post("/oauth/handoff", {**payload, "assertion": str(access)}, **origin).status_code, 403)
+        self.assertNotIn("_auth_user_id", browser.session)
+        response = browser.post("/oauth/handoff", payload, **origin)
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(browser.post("/oauth/handoff", payload, **origin).status_code, 400)
+        consent = browser.get(response["Location"])
+        self.assertEqual(consent.status_code, 200)
+        self.assertEqual(browser.post("/oauth/authorize", {**self.params, "action": "approve"}).status_code, 403)
+        csrf = browser.cookies["csrftoken"].value
+        approved = browser.post("/oauth/authorize", {**self.params, "action": "approve", "csrfmiddlewaretoken": csrf})
+        self.assertEqual(approved.status_code, 302)
+        other = Client()
+        start = other.get("/oauth/authorize", self.params)
+        handoff = parse_qs(urlparse(start["Location"]).query)["oauth"][0]
+        OAuthBrowserHandoff.objects.filter(pk=handoff).update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(other.post("/oauth/handoff", {**payload, "handoff": handoff}, **origin).status_code, 400)
+
+    def test_handoff_rejects_currently_disabled_user_with_profile_claims(self):
+        start = self.client.get("/oauth/authorize", self.params)
+        handoff = parse_qs(urlparse(start["Location"]).query)["oauth"][0]
+        token = RefreshToken.for_user(self.user).access_token
+        token["email"] = self.user.email
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+        response = self.client.post("/oauth/handoff", {"handoff": handoff, "assertion": str(token)},
+                                    HTTP_ORIGIN="https://cloud.agentsecrets.tech")
+        self.assertEqual(response.status_code, 401)

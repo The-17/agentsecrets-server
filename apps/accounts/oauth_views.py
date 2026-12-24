@@ -5,7 +5,7 @@ Mounted at SITE ROOT (not under /api/): the MCP bridge trims `/api` from
 the control-plane base before discovery, so these live at
 `/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token`.
 
-Flow: GET /oauth/authorize (validate → login form → consent screen) →
+Flow: GET /oauth/authorize (validate → branded web login → consent screen) →
 POST approve → 302 to loopback `redirect_uri?code=…&state=…` →
 POST /oauth/token (PKCE verify) → top-level JSON token bundle.
 
@@ -18,19 +18,27 @@ from __future__ import annotations
 import html
 import json
 import logging
-from urllib.parse import urlencode
+import secrets
+import uuid
+from datetime import timedelta
+from urllib.parse import urlencode, urlsplit
 
 from django.conf import settings
-from django.contrib.auth import authenticate, login
+from django.contrib.auth import login
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.middleware.csrf import get_token
 from django.shortcuts import redirect
+from django.utils import timezone
+from django.views.decorators.cache import never_cache
+from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework_simplejwt.exceptions import AuthenticationFailed, InvalidToken, TokenError
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.common.exceptions import AuthenticationError
 from . import oauth as oauth_svc
-from .models import User
+from .models import OAuthBrowserHandoff, User
 
 logger = logging.getLogger("apps.accounts")
 
@@ -154,51 +162,56 @@ def _validate_authorize_params(params: dict[str, str]) -> str | None:
     return None
 
 
+HANDOFF_COOKIE = "__Host-as-oauth-browser"
+HANDOFF_TTL = 600
+
+
+@csrf_exempt
+@require_POST
+@never_cache
+@sensitive_post_parameters("assertion")
+@sensitive_variables("token", "browser")
+def oauth_handoff(request: HttpRequest) -> HttpResponse:
+    origin = urlsplit(settings.OAUTH_WEB_LOGIN_URL)
+    if request.headers.get("Origin") != f"{origin.scheme}://{origin.netloc}":
+        return _error_page("Invalid login origin.", status=403)
+    try:
+        handoff_id = uuid.UUID(request.POST.get("handoff", ""))
+    except ValueError:
+        return _error_page("Invalid login transaction.")
+    browser = request.COOKIES.get(HANDOFF_COOKIE, "")
+    pending = OAuthBrowserHandoff.objects.filter(
+        pk=handoff_id, browser_hash=oauth_svc.hash_code(browser),
+        used_at__isnull=True, expires_at__gt=timezone.now(),
+    ).first()
+    if not browser or pending is None:
+        return _error_page("Login expired or belongs to another browser. Start again from your agent.")
+    auth = JWTAuthentication()
+    try:
+        token = auth.get_validated_token(request.POST.get("assertion", ""))
+        if token.get("recovery"):
+            return _error_page("Finish account recovery and sign in again before authorizing an agent.", status=403)
+        user = auth.get_user(token)
+    except (InvalidToken, TokenError, AuthenticationFailed):
+        return _error_page("Sign-in expired. Sign in again.", status=401)
+    claimed = OAuthBrowserHandoff.objects.filter(
+        pk=pending.pk, used_at__isnull=True, expires_at__gt=timezone.now(),
+    ).update(used_at=timezone.now())
+    if claimed != 1:
+        return _error_page("Login already completed. Start again from your agent.")
+    login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+    response = redirect("/oauth/authorize?" + urlencode(pending.params))
+    response.status_code = 303
+    response["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 def _redirect_with(params: dict[str, str], extra: dict[str, str]):
     sep = "&" if "?" in params["redirect_uri"] else "?"
     query = dict(extra)
     if params["state"]:
         query["state"] = params["state"]
     return redirect(params["redirect_uri"] + sep + urlencode(query))
-
-
-def _login_form(request: HttpRequest, params: dict[str, str], error: str | None = None) -> HttpResponse:
-    def hidden(name: str) -> str:
-        return (
-            f"<input type='hidden' name='{name}' "
-            f"value='{html.escape(params[name], quote=True)}'>"
-        )
-
-    err = (
-        f"<div class='as-alert'>{html.escape(error)}</div>" if error else ""
-    )
-    inner = (
-        "<h1 class='as-title'>Sign in</h1>"
-        "<p class='as-sub'>An AI agent (<b>AgentSecrets MCP Bridge</b>) is asking "
-        "for access to your account. Sign in to review the request.</p>"
-        f"{err}"
-        "<form method='post'>"
-        f"<input type='hidden' name='csrfmiddlewaretoken' value='{get_token(request)}'>"
-        "<input type='hidden' name='action' value='login'>"
-        + hidden("response_type")
-        + hidden("client_id")
-        + hidden("redirect_uri")
-        + hidden("scope")
-        + hidden("state")
-        + hidden("code_challenge")
-        + hidden("code_challenge_method")
-        + "<div class='as-field'><label for='as-email'>Email</label>"
-        "<input id='as-email' type='email' name='email' required autocomplete='email'></div>"
-        "<div class='as-field'><label for='as-pass'>Password</label>"
-        "<input id='as-pass' type='password' name='password' required "
-        "autocomplete='current-password'></div>"
-        "<button class='as-btn' type='submit'>Sign in</button>"
-        "</form>"
-    )
-    return HttpResponse(
-        _shell(title="Sign in", badge="Agent login", inner=inner),
-        content_type="text/html",
-    )
 
 
 def _consent_form(request: HttpRequest, params: dict[str, str], user: User) -> HttpResponse:
@@ -258,6 +271,7 @@ def oauth_discovery(request: HttpRequest) -> JsonResponse:
     return JsonResponse(oauth_svc.build_discovery(base_url=_issuer_base(request)))
 
 
+@never_cache
 def oauth_authorize(request: HttpRequest) -> HttpResponse:
     params = _read_params(request)
 
@@ -268,17 +282,9 @@ def oauth_authorize(request: HttpRequest) -> HttpResponse:
 
     if request.method == "POST":
         action = (request.POST.get("action") or "").strip()
-        if action == "login":
-            email = (request.POST.get("email") or "").strip()
-            password = request.POST.get("password") or ""
-            user = authenticate(request, email=email, password=password)
-            if user is None or not user.is_active:
-                return _login_form(request, params, error="Invalid email or password.")
-            login(request, user)
-            return _consent_form(request, params, user)
         if action == "approve":
             if not request.user.is_authenticated or not isinstance(request.user, User):
-                return _login_form(request, params, error="Session expired — sign in again.")
+                return _error_page("Session expired — sign in again.", status=401)
             if not request.user.is_active:
                 return _error_page("Account is disabled.", status=403)
             code = oauth_svc.issue_code(
@@ -294,10 +300,18 @@ def oauth_authorize(request: HttpRequest) -> HttpResponse:
             return _redirect_with(params, {"error": "access_denied"})
         return _error_page("Unknown action.", status=400)
 
-    # GET: login first, consent when already signed in.
     if request.user.is_authenticated and isinstance(request.user, User):
         return _consent_form(request, params, request.user)
-    return _login_form(request, params)
+    browser = request.COOKIES.get(HANDOFF_COOKIE) or secrets.token_urlsafe(32)
+    pending = OAuthBrowserHandoff.objects.create(
+        browser_hash=oauth_svc.hash_code(browser), params=params,
+        expires_at=timezone.now() + timedelta(seconds=HANDOFF_TTL),
+    )
+    response = redirect(settings.OAUTH_WEB_LOGIN_URL + "?oauth=" + str(pending.pk))
+    response.set_cookie(HANDOFF_COOKIE, browser, max_age=HANDOFF_TTL,
+                        secure=True, httponly=True, samesite="None", path="/")
+    response["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @csrf_exempt

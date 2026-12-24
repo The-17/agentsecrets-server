@@ -299,6 +299,14 @@ class OpaqueLoginChallenge(BaseModel):
         self.save(update_fields=["used_at"])
 
 
+class OAuthBrowserHandoff(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    browser_hash = models.CharField(max_length=64)
+    params = models.JSONField()
+    expires_at = models.DateTimeField(db_index=True)
+    used_at = models.DateTimeField(null=True)
+
+
 class OAuthAuthorizationCode(BaseModel):
     """
     Single-use authorization code for the OAuth 2.1 Authorization Code + PKCE

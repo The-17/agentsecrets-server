@@ -8,6 +8,7 @@ from apps.accounts.oauth_views import (
     oauth_authorize,
     oauth_discovery,
     oauth_token,
+    oauth_handoff,
 )
 from apps.common.views import health
 from apps.telemetry.api import telemetry_api
@@ -34,6 +35,7 @@ urlpatterns = [
     ),
     path("oauth/authorize", oauth_authorize, name="oauth-authorize"),
     path("oauth/token", oauth_token, name="oauth-token"),
+    path("oauth/handoff", oauth_handoff, name="oauth-handoff"),
 
     # Django Ninja API — all controllers auto-discovered
     # Note: Using different API instances allows us to run entirely different
