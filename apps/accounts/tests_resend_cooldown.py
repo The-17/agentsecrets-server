@@ -93,3 +93,42 @@ class ResendCooldownTests(TestCase):
             HTTP_AUTHORIZATION=f"Bearer {self.token(user)}",
         )
         self.assertEqual(res.status_code, 422)
+
+    def test_future_timestamp_does_not_extend_retry_beyond_cooldown(self):
+        user = make_user("future-code@example.com")
+        with patch(SEND, return_value=True):
+            self.client.post(
+                "/api/auth/resend-otp/",
+                data={"email": user.email},
+                content_type="application/json",
+            )
+            OneTimePassword.objects.filter(user=user).update(
+                created_at=timezone.now() + timedelta(seconds=5)
+            )
+            res = self.client.post(
+                "/api/auth/resend-otp/",
+                data={"email": user.email},
+                content_type="application/json",
+            )
+        self.assertEqual(res.status_code, 429)
+        self.assertEqual(res.json()["data"]["retry_after"], 60)
+
+    @override_settings(EMAIL_RESEND_COOLDOWN_SECONDS=0)
+    def test_disabled_cooldown_allows_resend_with_future_timestamp(self):
+        user = make_user("disabled-cooldown@example.com")
+        with patch(SEND, return_value=True) as send:
+            self.client.post(
+                "/api/auth/resend-otp/",
+                data={"email": user.email},
+                content_type="application/json",
+            )
+            OneTimePassword.objects.filter(user=user).update(
+                created_at=timezone.now() + timedelta(seconds=5)
+            )
+            res = self.client.post(
+                "/api/auth/resend-otp/",
+                data={"email": user.email},
+                content_type="application/json",
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(send.call_count, 2)

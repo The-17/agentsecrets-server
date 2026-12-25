@@ -681,7 +681,7 @@ class AccountService:
             user=user, purpose=EmailChallengePurpose.VERIFY_EMAIL
         ).afirst()
         if recent and recent.created_at:
-            elapsed = (now - recent.created_at).total_seconds()
+            elapsed = max(0, (now - recent.created_at).total_seconds())
             if elapsed < cooldown:
                 from apps.common.exceptions import RequestError
 
