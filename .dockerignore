@@ -2,6 +2,11 @@
 .gitignore
 .dockerignore
 .agentsecrets
+.env
+.env.*
+**/.env
+**/.env.*
+.review-venv
 .vscode
 .idea
 __pycache__
