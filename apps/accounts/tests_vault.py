@@ -187,6 +187,13 @@ class VaultPolicyTests(SimpleTestCase):
         with self.assertRaises(BodyValidationError):
             validate_vault_update(current, nxt, expected_version=1, user_id=USER_ID)
 
+    def test_pinned_pubkey_rejects_substitution_at_proof_verification(self):
+        other = SigningKey.generate()
+        vault = synthetic_vault(other, version=1, recovery=True, confirmed=False)
+        pinned = base64.b64encode(bytes(self.key.verify_key)).decode("ascii")
+        with self.assertRaisesMessage(BodyValidationError, "vault public key changed"):
+            validate_vault(vault, user_id=USER_ID, pinned_pubkey=pinned)
+
     def test_next_version_must_be_expected_plus_one(self):
         current = synthetic_vault(self.key, version=1, recovery=True, confirmed=False)
         nxt = synthetic_vault(self.key, version=3, recovery=True, confirmed=False)

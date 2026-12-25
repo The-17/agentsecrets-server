@@ -223,10 +223,12 @@ ROTATION_TOKEN = config("ROTATION_TOKEN", default="")
 # Comma-separated key_id:hex_pubkey pairs the control plane trusts for
 # resolver-originated internal RPCs. Several keys are held during a rotation
 # overlap; selection is by X-Resolver-Key-ID. The resolver holds the private
-# half, so no shared secret exists (ADR 008). When empty, the control plane
-# discovers the key from RESOLVER_URL and needs no hand-copied key.
+# half, so no shared secret exists (ADR 008).
 RESOLVER_TRUSTED_KEYS = config("RESOLVER_TRUSTED_KEYS", default="")
-RESOLVER_URL = config("RESOLVER_URL", default="https://resolver.agentsecrets.tech")
+# One resolver host. No environment variable or config file can move
+# credential resolution, trusted-key discovery or billing off this host.
+# Tests may override the Django setting in-process with override_settings.
+RESOLVER_URL = "https://resolver.agentsecrets.tech"
 
 # Brevo transactional email. This is the HTTP API (api.brevo.com/v3/smtp/email),
 # not an SMTP relay: no SMTP host, port or credentials are needed. With

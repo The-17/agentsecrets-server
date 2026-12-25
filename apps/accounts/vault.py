@@ -207,7 +207,7 @@ def _validate_envelope(envelope: Any, seen_ids: set[str]) -> None:
         _fail(f"envelope {envelope_id} must not carry Argon2 parameters")
 
 
-def validate_vault(vault: Any, *, user_id: str) -> None:
+def validate_vault(vault: Any, *, user_id: str, pinned_pubkey: str | None = None) -> None:
     if not isinstance(vault, dict):
         _fail("vault must be an object")
     if vault.get("version") not in SUPPORTED_VAULT_VERSIONS:
@@ -270,7 +270,7 @@ def validate_vault(vault: Any, *, user_id: str) -> None:
     if not isinstance(proof.get("timestamp"), int) or isinstance(proof.get("timestamp"), bool):
         _fail("proof.timestamp must be an integer")
     _b64(proof.get("nonce"), "proof.nonce", length=16)
-    verify_proof(vault, user_id)
+    verify_proof(vault, user_id, pinned_pubkey=pinned_pubkey)
 
 
 def validate_vault_update(
@@ -280,7 +280,8 @@ def validate_vault_update(
     expected_version: int,
     user_id: str,
 ) -> None:
-    validate_vault(next_vault, user_id=user_id)
+    pinned = current.get("vault_pubkey") if isinstance(current, dict) else None
+    validate_vault(next_vault, user_id=user_id, pinned_pubkey=pinned)
     if next_vault["vault_version"] != expected_version + 1:
         _fail("vault_version must equal expected_version + 1")
 
