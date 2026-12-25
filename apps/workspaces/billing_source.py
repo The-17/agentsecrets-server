@@ -45,7 +45,13 @@ async def bearer_for_user(user) -> str:
     a bare billing_id is always refused. The workspace owner is the identity
     the resolver expects for a workspace-owned account.
     """
-    return await sync_to_async(_mint_bearer, thread_sensitive=False)(user)
+    # ORM writes must run on the thread-sensitive executor. Django's
+    # close_old_connections runs on that thread at request start/finish; on
+    # thread_sensitive=False workers CONN_MAX_AGE and CONN_HEALTH_CHECKS never
+    # reset, so a pooled Postgres connection dropped between requests returns
+    # "connection already closed" (psycopg2 InterfaceError / OperationalError)
+    # on the next write.
+    return await sync_to_async(_mint_bearer, thread_sensitive=True)(user)
 
 
 async def resolver_plan(*, billing_id: str, user) -> Optional[dict]:
