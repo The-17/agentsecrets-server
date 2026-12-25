@@ -43,6 +43,8 @@ services:
       - POSTGRES_SSLMODE=disable
       - RUN_MIGRATIONS=true
       - COLLECT_STATIC=true
+      - OPAQUE_SIDECAR_TOKEN=${OPAQUE_SIDECAR_TOKEN:?Set a persistent sidecar token}
+      - OPAQUE_SERVER_KEY_MATERIAL=${OPAQUE_SERVER_KEY_MATERIAL:?Set persistent OPAQUE server key material}
     volumes:
       - static_volume:/app/staticfiles
 
