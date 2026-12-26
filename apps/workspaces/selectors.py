@@ -108,7 +108,7 @@ class WorkspaceSelector:
         return member
 
     @staticmethod
-    async def resolve_tier(*, workspace_id: str) -> str:
+    async def resolve_tier(*, workspace_id: str, workspace: Workspace | None = None) -> str:
         """The workspace's plan, confirmed against the resolver and cached.
 
         The only owner of "is this workspace Pro". The local ``tier`` mirror is
@@ -124,7 +124,9 @@ class WorkspaceSelector:
         if tier is not None:
             return tier
 
-        ws = await Workspace.objects.filter(id=workspace_id).select_related("owner").afirst()
+        ws = workspace
+        if ws is None:
+            ws = await Workspace.objects.filter(id=workspace_id).select_related("owner").afirst()
         if ws is None:
             return "unknown"
         db_tier = getattr(ws, "tier", None)
@@ -152,30 +154,21 @@ class WorkspaceSelector:
     async def list_user_workspaces(*, user: User) -> list[dict[str, Any]]:
         memberships = Membership.objects.filter(
             user=user, status=MembershipStatus.ACTIVE
-        ).values(
-            "role",
-            "encrypted_workspace_key",
-            "workspace__id",
-            "workspace__name",
-            "workspace__type",
-            "workspace__tier",
-            "workspace__billing_id",
-            "workspace__owner__billing_id",
-            "workspace__created_at",
-        )
+        ).select_related("workspace", "workspace__owner")
         result = []
         async for m in memberships:
-            tier = await WorkspaceSelector.resolve_tier(workspace_id=str(m["workspace__id"]))
+            workspace = m.workspace
+            tier = await WorkspaceSelector.resolve_tier(workspace_id=str(workspace.id), workspace=workspace)
             result.append(
                 {
-                    "id": str(m["workspace__id"]),
-                    "name": m["workspace__name"],
-                    "type": m["workspace__type"],
+                    "id": str(workspace.id),
+                    "name": workspace.name,
+                    "type": workspace.type,
                     "tier": tier,
-                    "role": m["role"],
-                    "billing_id": (m["workspace__billing_id"] if tier == "pro" else None) or m["workspace__owner__billing_id"],
-                    "encrypted_workspace_key": m["encrypted_workspace_key"],
-                    "created_at": m["workspace__created_at"].isoformat() if m["workspace__created_at"] else None,
+                    "role": m.role,
+                    "billing_id": (workspace.billing_id if tier == "pro" else None) or workspace.owner.billing_id,
+                    "encrypted_workspace_key": m.encrypted_workspace_key,
+                    "created_at": workspace.created_at.isoformat() if workspace.created_at else None,
                 }
             )
         return result
