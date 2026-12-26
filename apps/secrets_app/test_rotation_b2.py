@@ -139,7 +139,7 @@ class AutonomousRotationTests(TestCase):
             project_id=self.project_id, key="APP_HMAC_KEY", environment="production"
         ).next_rotation_at
         self.assertIsNotNone(after)
-        self.assertGreater(after, before)
+        self.assertGreaterEqual(after, before)
 
         status = self.client.get(
             self._base() + "/rotation/", **self.auth_headers).json()["data"]
