@@ -6,7 +6,8 @@ import json
 import time
 from datetime import timedelta
 
-from django.test import TestCase
+from asgiref.sync import async_to_sync
+from django.test import AsyncClient, TestCase
 from django.utils import timezone
 from nacl.signing import SigningKey
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -266,3 +267,26 @@ class TokenRotationTests(TestCase):
         )
         self.assertNotIn(self.raw, blob)
         self.assertNotIn(new_raw, blob)
+
+    def test_due_workspaces_async_view_does_not_touch_sync_orm(self):
+        res = self.client.put(
+            self._policy_url(self.token_id),
+            data={"enabled": True, "period_days": 1},
+            content_type="application/json",
+            **self.auth_headers,
+        )
+        self.assertEqual(res.status_code, 200)
+        AgentToken.objects.filter(id=self.token_id).update(
+            next_rotation_at=timezone.now() - timedelta(minutes=1)
+        )
+        path = "/api/internal/rotation/workspaces/"
+        signed = self._signed("GET", path)
+        headers = {
+            k[len("HTTP_"):].replace("_", "-"): v
+            for k, v in signed.items() if k.startswith("HTTP_")
+        }
+        with self.settings(RESOLVER_TRUSTED_KEYS=f"test-key:{self.verify_hex}"):
+            response = async_to_sync(AsyncClient().get)(path, headers=headers)
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        ids = [row["workspace_id"] for row in response.json()["data"]]
+        self.assertIn(str(self.workspace.id), ids)

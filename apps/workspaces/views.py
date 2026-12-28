@@ -675,24 +675,43 @@ class ResolverController:
     async def rotation_workspaces(self, request):
         """Workspaces with a due rotation, so the resolver sweep does not
         depend on a workload token having touched it since startup."""
+        from asgiref.sync import sync_to_async
         from django.utils import timezone
 
         from apps.secrets_app.models import Secret
 
         from .models import AgentToken, Workspace
 
-        now = timezone.now()
-        value_ids = Secret.objects.filter(
-            rotation_period__isnull=False, next_rotation_at__lte=now
-        ).exclude(rotation_type="none").values_list("project__workspace_id", flat=True).distinct()
-        token_ids = AgentToken.objects.filter(
-            rotation_period__isnull=False,
-            next_rotation_at__lte=now,
-            rotation_state="active",
-            revoked_at__isnull=True,
-        ).values_list("workspace_id", flat=True).distinct()
-        ids = {str(i) for i in value_ids} | {str(i) for i in token_ids}
-        rows = await Workspace.objects.filter(id__in=ids).values("id", "billing_id")
+        def load_due_workspaces():
+            # Every queryset here is synchronous. Evaluating any of them in
+            # this async view raises SynchronousOnlyOperation under a real
+            # ASGI request, which made the resolver sweep see a 500 even
+            # though the unit tests passed through a sync test client.
+            now = timezone.now()
+            value_ids = list(
+                Secret.objects.filter(
+                    rotation_period__isnull=False, next_rotation_at__lte=now
+                )
+                .exclude(rotation_type="none")
+                .values_list("project__workspace_id", flat=True)
+                .distinct()
+            )
+            token_ids = list(
+                AgentToken.objects.filter(
+                    rotation_period__isnull=False,
+                    next_rotation_at__lte=now,
+                    rotation_state="active",
+                    revoked_at__isnull=True,
+                )
+                .values_list("workspace_id", flat=True)
+                .distinct()
+            )
+            ids = {str(i) for i in value_ids} | {str(i) for i in token_ids}
+            return list(
+                Workspace.objects.filter(id__in=ids).values("id", "billing_id")
+            )
+
+        rows = await sync_to_async(load_due_workspaces, thread_sensitive=True)()
         data = [{"workspace_id": str(r["id"]), "billing_id": r["billing_id"] or ""} for r in rows]
         return CustomResponse.success(message="Rotation workspaces retrieved", data=data)
 
