@@ -20,13 +20,15 @@ from django.conf import settings
 RESOLVER_TIMEOUT_S = 1.5
 
 
-def _fetch_subscription(billing_id: str, bearer: str) -> Optional[dict]:
+def _fetch_subscription(
+    billing_id: str, bearer: str, timeout_s: float = RESOLVER_TIMEOUT_S
+) -> Optional[dict]:
     base = getattr(settings, "RESOLVER_URL", "https://resolver.agentsecrets.tech").rstrip("/")
     query = urllib.parse.urlencode({"billing_id": billing_id})
     req = urllib.request.Request(f"{base}/v1/billing/subscription?{query}", method="GET")
     req.add_header("Authorization", f"Bearer {bearer}")
     try:
-        with urllib.request.urlopen(req, timeout=RESOLVER_TIMEOUT_S) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception:
         return None
@@ -54,7 +56,9 @@ async def bearer_for_user(user) -> str:
     return await sync_to_async(_mint_bearer, thread_sensitive=True)(user)
 
 
-async def resolver_plan(*, billing_id: str, user) -> Optional[dict]:
+async def resolver_plan(
+    *, billing_id: str, user, timeout_s: float = RESOLVER_TIMEOUT_S
+) -> Optional[dict]:
     """Return the resolver subscription payload, or None when unreachable.
 
     The workspace owner is minted a short-lived bearer because the resolver
@@ -67,7 +71,9 @@ async def resolver_plan(*, billing_id: str, user) -> Optional[dict]:
         # No payable account exists; the resolver would only echo Free.
         return None
     bearer = await bearer_for_user(user)
-    return await sync_to_async(_fetch_subscription, thread_sensitive=False)(billing_id, bearer)
+    return await sync_to_async(_fetch_subscription, thread_sensitive=False)(
+        billing_id, bearer, timeout_s
+    )
 
 
 def plan_is_pro(payload: Optional[dict]) -> bool:

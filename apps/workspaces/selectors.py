@@ -108,6 +108,45 @@ class WorkspaceSelector:
         return member
 
     @staticmethod
+    async def resolve_quota_subscription(*, workspace: Workspace) -> dict | None:
+        """Read the resolver billing payload that carries this workspace's quota.
+
+        The resolver only authorizes the owner/admin of the effective billing
+        account, so a plain workspace member cannot read it directly. Every
+        member is allowed to see the quota number on the dashboard, so the
+        control plane reads with the owner's short-lived bearer and returns
+        aggregate counts only. Mutations still require the member's own
+        credential at the resolver.
+
+        A reserved ws_bill_* account only carries usage once it is an active
+        Pro subscription; before that (or after a failed checkout) the workspace
+        still draws from its effective pool, so fall back to that pool.
+        """
+        effective_billing_id = workspace.effective_billing_id
+        candidates: list[str] = []
+        if workspace.billing_id and workspace.billing_id != effective_billing_id:
+            candidates.append(workspace.billing_id)
+        if effective_billing_id:
+            candidates.append(effective_billing_id)
+
+        fallback = None
+        for index, billing_id in enumerate(candidates):
+            payload = await resolver_plan(
+                billing_id=billing_id, user=workspace.owner, timeout_s=2.0
+            )
+            if payload is None:
+                # A timeout or denial is resolver-wide; skip the fallback so the
+                # dashboard waits for one timeout instead of two.
+                return None
+            if plan_is_pro(payload):
+                return payload
+            if billing_id == effective_billing_id:
+                fallback = payload
+            elif index == len(candidates) - 1:
+                fallback = payload
+        return fallback
+
+    @staticmethod
     async def resolve_tier(*, workspace_id: str, workspace: Workspace | None = None) -> str:
         """The workspace's plan, confirmed against the resolver and cached.
 

@@ -30,6 +30,7 @@ from apps.workspaces.views import (  # noqa: F401, E402
     WorkloadController, DelegationController, ForensicController,
     InviteController,
 )
+from apps.workspaces.billing_views import WorkspaceBillingQuotaController  # noqa: F401, E402
 from apps.migration.views import MigrationController  # noqa: F401, E402
 
 api.auto_discover_controllers()
